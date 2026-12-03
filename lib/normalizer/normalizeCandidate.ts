@@ -1,4 +1,5 @@
 import { isPlausibleLocation } from "@/lib/search/locations";
+import { cleanPersonName } from "./cleanName";
 
 export type Provider = "PDL" | "GITHUB" | "TAVILY" | "EXA" | "SERPER" | "INTERNAL_DB";
 
@@ -77,6 +78,17 @@ export interface NormalizedCandidate {
   profileUrl?: string;
   rawData: unknown; // stored as-is into CandidateProvider.rawData for audit/re-enrichment
 }
+
+export interface EnrichedProfileFields {
+  name?: string;
+  title?: string;
+  company?: string;
+  summary?: string;
+  location?: string;
+  experienceYears?: number;
+}
+
+const isPlaceholderTitle = (t?: string) => !t || /^professional$/i.test(t.trim());
 
 // ─── Shared helpers ─────────────────────────────────────────────────────
 
@@ -239,7 +251,7 @@ export function normalizePDLCandidate(
     : record.github_url;
 
   return {
-    fullName: record.full_name || `${record.first_name ?? ""} ${record.last_name ?? ""}`.trim() || "Unknown",
+    fullName: cleanPersonName(record.full_name || `${record.first_name ?? ""} ${record.last_name ?? ""}`) || "Unknown",
     currentTitle: record.job_title,
     currentCompany: record.job_company_name,
     location: record.location_name,
@@ -297,6 +309,7 @@ export function normalizeGitHubCandidate(
   matchedSkills: string[],
   confirmedLanguageSkills: string[],
   detectedSkills: string[] = [],
+  enriched: EnrichedProfileFields = {},
 ): NormalizedCandidate {
   const identities: NormalizedIdentity[] = [
     { type: "GITHUB_LOGIN", value: profile.login.toLowerCase() },
@@ -332,11 +345,14 @@ export function normalizeGitHubCandidate(
   }
 
   return {
-    fullName: profile.name?.trim() || profile.login,
-    currentTitle: "Professional", // upstream Groq enrichment already refines this from bio before normalize() is called
-    currentCompany: profile.company?.replace(/^@/, "").trim() || undefined,
-    location: profile.location ?? undefined,
-    summary: profile.bio ?? undefined,
+    fullName: cleanPersonName(profile.name) || profile.login,
+    // fullName: enriched.name?.trim() || profile.name?.trim() || profile.login,
+    currentTitle: isPlaceholderTitle(enriched.title) ? undefined : enriched.title,
+    currentCompany:
+      enriched.company?.trim() || profile.company?.replace(/^@/, "").trim() || undefined,
+    location: enriched.location ?? profile.location ?? undefined,
+    summary: enriched.summary?.trim() || profile.bio || undefined,
+    experienceYears: enriched.experienceYears,
 
     // Salary/certifications: no such fields exist anywhere on GitHub's user
     // API (confirmed) — certifications come only from the bio heuristic above.
@@ -419,7 +435,7 @@ export function normalizeWebCandidate(candidate: WebCandidateForNormalize): Norm
   const otwSignal = detectOpenToWorkFromText(sourceText);
 
   return {
-    fullName: candidate.name,
+    fullName: cleanPersonName(candidate.name) || candidate.name,
     currentTitle: candidate.title,
     currentCompany: candidate.company || undefined,
     location: isPlausibleLocation(candidate.location) ? candidate.location : undefined,

@@ -8,7 +8,7 @@ import ResumeUploader from "@/components/ResumeUploader";
 
 export default function ScreenSetupPanel() {
     const router = useRouter();
-    const { jdMode, structuredJD, freeTextJD, groqApiKey } = useJD();
+    const { jdMode, structuredJD, freeTextJD } = useJD();
     const { files, setFiles, error, runScreening } = useScreening();
 
     const isFreeText = jdMode === "freetext";
@@ -18,10 +18,10 @@ export default function ScreenSetupPanel() {
     const hasJD = isFreeText
         ? freeTextJD.trim().length >= 20
         : structuredJD.title.trim().length > 0 && structuredJD.mustHaveSkills.length > 0;
-    const canSubmit = files.length > 0 && groqApiKey.trim().length > 10 && hasJD;
+    const canSubmit = files.length > 0 && hasJD;
 
     const handleRun = async () => {
-        const ok = await runScreening({ jdMode, structuredJD, freeTextJD, groqApiKey });
+        const ok = await runScreening({ jdMode, structuredJD, freeTextJD });
         if (ok) router.push("/screen/results");
     };
 
@@ -99,7 +99,6 @@ export default function ScreenSetupPanel() {
             {!canSubmit && (
                 <p className="text-center text-[12px] text-(--text-muted) mt-2">
                     {!hasJD ? "Set a job description on the home page · " : ""}
-                    {!groqApiKey ? "Add your Groq API key · " : ""}
                     {files.length === 0 ? "Upload at least one resume" : ""}
                 </p>
             )}

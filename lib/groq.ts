@@ -1,14 +1,21 @@
+export interface GroqUsage {
+  promptTokens: number;
+  completionTokens: number; // as reported by Groq; for reasoning models this normally includes reasoning tokens
+  totalTokens: number;
+  reasoningTokens?: number; // only if Groq reports it
+  finishReason?: string;    // "length" => response was truncated by maxTokens
+}
+
 interface GroqOptions {
   apiKey: string;
-  /** Optional fallback keys, tried in order if apiKey is cooling down or fails with a retryable error. */
   apiKeys?: string[];
   maxTokens?: number;
   temperature?: number;
   model?: string;
-  responseFormat?: {
-    type: "text" | "json_object";
-  };
+  responseFormat?: { type: "text" | "json_object" };
   reasoningFormat?: "hidden" | "raw" | "parsed";
+  reasoningEffort?: "low" | "medium" | "high";
+  onUsage?: (usage: GroqUsage) => void;
 }
 
 // ── Tunables ─────────────────────────────────────────────────────────────
@@ -200,13 +207,10 @@ async function callGroqOnce(
   prompt: string,
   key: string,
   opts: Omit<GroqOptions, "apiKey" | "apiKeys">,
-): Promise<string> {
+): Promise<{ content: string; usage?: GroqUsage }> {
   const {
-    maxTokens = 1000,
-    temperature = 0.1,
-    model = "openai/gpt-oss-20b",
-    responseFormat,
-    reasoningFormat,
+    maxTokens = 1000, temperature = 0.1, model = "openai/gpt-oss-20b",
+    responseFormat, reasoningFormat, reasoningEffort,
   } = opts;
 
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -221,6 +225,7 @@ async function callGroqOnce(
       temperature,
       ...(responseFormat ? { response_format: responseFormat } : {}),
       ...(reasoningFormat ? { reasoning_format: reasoningFormat } : {}),
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       messages: [{ role: "user", content: prompt }],
     }),
   });
@@ -257,7 +262,17 @@ async function callGroqOnce(
   }
 
   const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? "";
+  const u = data.usage;
+  const usage: GroqUsage | undefined = u && typeof u.total_tokens === "number"
+    ? {
+      promptTokens: u.prompt_tokens ?? 0,
+      completionTokens: u.completion_tokens ?? 0,
+      totalTokens: u.total_tokens,
+      reasoningTokens: u.completion_tokens_details?.reasoning_tokens,
+      finishReason: data.choices?.[0]?.finish_reason,
+    }
+    : undefined;
+  return { content: data.choices?.[0]?.message?.content ?? "", usage };
 }
 
 async function callWithRetry(
@@ -281,9 +296,10 @@ async function callWithRetry(
     try {
       const estimatedTokens = estimateTokens(prompt) + (opts.maxTokens ?? 1000);
       await waitForCapacity(key, estimatedTokens);
-      const result = await callGroqOnce(prompt, key, opts);
-      recordUsage(key, estimatedTokens);
-      return result;
+      const { content, usage } = await callGroqOnce(prompt, key, opts);
+      recordUsage(key, usage?.totalTokens ?? estimatedTokens); // real usage when Groq reports it
+      if (usage) opts.onUsage?.(usage);
+      return content;
     } catch (error) {
       lastError = error;
       if (!isRetryable(error)) throw error; // 401/400/etc: retrying the SAME key can't help (groqGenerate decides about the NEXT key)

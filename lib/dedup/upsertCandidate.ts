@@ -20,6 +20,7 @@ import {
     OpenToWorkStatus,
 } from "@/lib/normalizer/normalizeCandidate";
 import { isPlausiblePersonName } from "@/lib/normalizer/validateName";
+import { cleanPersonName } from "../normalizer/cleanName";
 
 // Higher = more trustworthy for OVERWRITING core profile fields.
 // PDL: structured, verified records.
@@ -161,7 +162,7 @@ async function findExistingCandidateId(normalized: NormalizedCandidate): Promise
 
 function buildCreateData(normalized: NormalizedCandidate, trust: number) {
     return {
-        fullName: normalized.fullName,
+        fullName: cleanPersonName(normalized.fullName) || normalized.fullName,
         currentTitle: normalized.currentTitle,
         currentCompany: normalized.currentCompany,
         location: normalized.location,
@@ -185,12 +186,14 @@ function buildMergeUpdate(
     incomingTrust: number,
 ) {
     const data: Record<string, unknown> = { lastSeenAt: new Date() };
+    const isPlaceholder = (t?: string | null) => !t || /^professional$/i.test(t.trim());
 
     // Core descriptive fields: only overwrite when this result is at least as
     // trustworthy as whatever currently owns them.
     if (incomingTrust >= existing.profileTrustScore) {
-        if (normalized.fullName && isPlausiblePersonName(normalized.fullName)) data.fullName = normalized.fullName;
-        if (normalized.currentTitle) data.currentTitle = normalized.currentTitle;
+        const clean = cleanPersonName(normalized.fullName);
+        if (clean && isPlausiblePersonName(clean)) data.fullName = clean;
+        if (!isPlaceholder(normalized.currentTitle)) data.currentTitle = normalized.currentTitle;
         if (normalized.currentCompany) data.currentCompany = normalized.currentCompany;
         if (normalized.location) data.location = normalized.location;
         if (normalized.summary) data.summary = normalized.summary;

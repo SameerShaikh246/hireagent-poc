@@ -1,4 +1,5 @@
-import { groqGenerate } from "@/lib/groq";
+import { createHash } from "crypto";
+import { trackedGroq, bumpMetric, setReturned, runSearchWithMetrics, salvageCandidates } from "@/lib/search/groqMetrics";
 import { NextRequest, NextResponse } from "next/server";
 import { normalizePDLCandidate, normalizeGitHubCandidate, normalizeWebCandidate, normalizeProfileUrl } from "@/lib/normalizer/normalizeCandidate";
 import { upsertCandidate } from "@/lib/dedup/upsertCandidate";
@@ -19,6 +20,8 @@ import { parseExperienceYears, parseEducation } from "@/lib/normalizer/parseProf
 import { cleanLocations, expandLocation, expandLocations, extractLocationFromText, isPlausibleLocation, extractLocationsFromJD } from "@/lib/search/locations";
 import { isPlausiblePersonName, nameFromLinkedInUrl, UNKNOWN_NAME } from "@/lib/normalizer/validateName";
 import { normalize, aliasesFor, canonicalSkill, matchSkillsInText, extractAllSkills, verifySkillsAgainstText } from "@/lib/skills/skillCatalog";
+import { groundLocations } from "@/lib/search/locations";
+import { cleanPersonName } from "@/lib/normalizer/cleanName";
 
 // A search may fetch several pages (each a provider call + a Groq call + DB
 // writes), which can outlast the default serverless timeout on some hosts.
@@ -104,38 +107,7 @@ type Provider = "pdl" | "tavily" | "exa" | "serper" | "github" | "db";
 type RawResult = { title: string; url: string; snippet: string };
 type JDMode = "structured" | "freetext";
 
-// ─── Skill matching (shared) ───────────────────────────────────────────────────
-const SKILL_ALIASES: Record<string, string[]> = {
-  javascript: ["javascript", "js", "ecmascript", "es6", "es2015"],
-  typescript: ["typescript", "ts"],
-  react: ["react", "reactjs", "react.js"],
-  nextjs: ["next", "next.js", "nextjs"],
-  nodejs: ["node", "node.js", "nodejs"],
-  html: ["html", "html5"],
-  css: ["css", "css3", "scss", "sass"],
-  aws: ["aws", "amazon web services"],
-  redux: ["redux", "redux toolkit"],
-  graphql: ["graphql", "gql"],
-  postgresql: ["postgresql", "postgres", "psql"],
-  angular: ["angular", "angularjs"],
-  vue: ["vue", "vuejs", "vue.js"],
-  docker: ["docker", "containerization"],
-  kubernetes: ["kubernetes", "k8s"],
-  mongodb: ["mongodb", "mongo"],
-  sql: ["sql", "mysql", "mssql"],
-  python: ["python", "python3"],
-  java: ["java", "java8", "java11"],
-  git: ["git", "github", "gitlab"],
-  selenium: ["selenium", "selenium webdriver"],
-  cypress: ["cypress"],
-  jest: ["jest", "testing library"],
-  tensorflow: ["tensorflow", "tf"],
-  pytorch: ["pytorch", "torch"],
-  "machine learning": ["machine learning", "ml", "deep learning"],
-  tableau: ["tableau"],
-  "power bi": ["power bi", "powerbi"],
-};
-
+const REUSE_ENRICHED_PROFILES = process.env.REUSE_ENRICHED_PROFILES === "1"; // off by default
 
 // ─── Hard allow-list sanitizer ─────────────────────────────────────────────────
 // CRITICAL: this is the single source of truth that prevents any skill outside
@@ -150,6 +122,28 @@ function sanitizeToAllowedSkills(skills: string[], allSkills: string[]): string[
       .map((s) => canonicalSkill(s))
       .filter((s) => allowedCanonical.has(s))
   )];
+}
+
+
+function looksRawSummary(s?: string | null): boolean {
+  if (!s || !s.trim()) return true;
+  return /^\s*#/.test(s) || /##\s/.test(s) || /\[\.\.\.\]/.test(s) ||
+    /\b(Headline|Current role|Seniority|LinkedIn|Description):/i.test(s);
+}
+
+function fallbackSummary(c: WebCandidate): string {
+  const role = c.title && !/^professional$/i.test(c.title) ? c.title : "Professional";
+  const skills = (c.matchedSkills.length ? c.matchedSkills : c.detectedSkills ?? []).slice(0, 6);
+  return [
+    `${role}${c.company ? ` at ${c.company}` : ""}`,
+    c.experienceYears ? `${c.experienceYears}+ years of experience` : "",
+    c.location ?? "",
+    skills.length ? `Skills: ${skills.join(", ")}` : "",
+  ].filter(Boolean).join(" · ").slice(0, 350);
+}
+
+function ensureCleanSummary(c: WebCandidate): void {
+  if (looksRawSummary(c.snippet)) c.snippet = fallbackSummary(c);
 }
 
 // ─── Simple relevance scorer (web-search fallback) ────────────────────────────
@@ -204,69 +198,38 @@ interface ExtractedJDFields {
   locations: string[];
 }
 
-async function extractJDFieldsForSearch(
+async function extractJDFieldsUncached(
   jdText: string,
 ): Promise<ExtractedJDFields> {
-  const prompt = `You are a recruiting assistant.
-
-Extract structured hiring criteria from the job description below.
-
-Return ONLY valid JSON matching exactly this shape:
-{
-  "jobTitle": "string",
-  "mandatorySkills": ["string"],
-  "mustHaveSkills": ["string"],
-  "niceToHaveSkills": ["string"],
-  "locations": ["string"]
-}
-
-Rules:
-
-- "mandatorySkills": absolute non-negotiable requirements explicitly called out as "must have", "required", "mandatory", or "non-negotiable".
-- "mustHaveSkills": important skills clearly expected for the role but not explicitly flagged as non-negotiable.
-- "niceToHaveSkills": bonus, preferred, or "good to have" skills.
-- Never duplicate a skill across the three lists.
-- Use short, common skill names such as "React", "AWS", "SQL".
-- Maximum 8 items per list.
-- "jobTitle" should be the single best-fit role title, such as "Senior Backend Engineer".
-- Only extract skills that are explicitly mentioned in the job description.
-- Do not infer related, implied, commonly paired, or industry-standard skills.
-- For example, if the JD says "React", do not add JavaScript, HTML, CSS, Redux, or TypeScript unless they are explicitly mentioned.
-- If the JD mentions a technology only as background/context and does not require or prefer it, do not include it as a hiring skill.
-- Do not convert responsibilities into skills unless the responsibility explicitly names a skill or technology.
-- Ignore technologies mentioned only as company infrastructure, existing systems,
-  examples, unrelated teams, or general company background unless the JD explicitly
-  requires candidates to have those skills.
-- Ignore technologies mentioned only in phrases such as "we use", "our stack includes",
-  "you may work alongside", or "our engineering team uses", unless the candidate is
-  explicitly expected to know them.
-- "locations": the candidate work locations the JD explicitly requires or prefers, taken ONLY from
-  an explicit location statement such as "Location:", "Required location:", "Preferred location:",
-  "Work location:", "Based in" or "Candidates must be in".
-- Return city names only (for example "Pune", "Hyderabad"). Correct obvious spelling mistakes
-  ("hydrabad" -> "Hyderabad", "banglore" -> "Bengaluru").
-- Split lists such as "pune, hydrabad" or "Pune / Mumbai" into separate entries. Maximum 5.
-- Do NOT include "Remote", "Hybrid", "Onsite", "India" on its own, or cities that appear only as
-  company headquarters, clients, offices of other teams or background information.
-- If the JD does not state a candidate location requirement, return an empty array.
+  const prompt = `Extract hiring criteria from the job description. Return ONLY JSON:
+{"jobTitle":"","mandatorySkills":[],"mustHaveSkills":[],"niceToHaveSkills":[],"locations":[]}
+- mandatorySkills: explicitly "must have/required/mandatory/non-negotiable". mustHaveSkills: clearly expected, not flagged non-negotiable. niceToHaveSkills: preferred/bonus/good to have. No skill in more than one list; max 8 each; short common names ("React","AWS").
+- Only skills/technologies the JD explicitly names as required or preferred for the candidate. Do not infer related ones (React does not imply JavaScript/HTML/CSS/Redux/TypeScript). Ignore tech mentioned only as company stack, existing systems, examples, "we use", "our stack includes", or other teams. Don't turn responsibilities into skills unless a technology is named.
+- jobTitle: single best-fit role title.
+- locations: city names ONLY from an explicit statement ("Location:", "Required/Preferred/Work location:", "Based in", "Candidates must be in"), including lists on following bullet lines. Fix typos ... None stated -> [].
 
 
-
-Job description:
-
+JD:
 """${jdText.slice(0, 6000)}"""`;
 
-  const raw = await groqGenerate(prompt, {
-    ...getCentralGroqKeys(),
-    model: "openai/gpt-oss-20b",
-    temperature: 0.1,
-    maxTokens: 800,
-    reasoningFormat: "hidden",
-    responseFormat: {
-      type: "json_object",
-    },
-  });
-
+  let raw: string;
+  try {
+    ({ raw } = await trackedGroq("jd_extraction", prompt, {
+      ...getCentralGroqKeys(), model: "openai/gpt-oss-20b", temperature: 0.1,
+      maxTokens: 2000, reasoningEffort: "low", reasoningFormat: "hidden",
+      responseFormat: { type: "json_object" },
+    }));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/json_validate_failed/.test(msg)) throw e;
+    // strict JSON mode rejected it, so retry in plain text mode
+    ({ raw } = await trackedGroq("jd_extraction_retry", prompt, {
+      ...getCentralGroqKeys(), model: "openai/gpt-oss-20b", temperature: 0.1,
+      maxTokens: 2500, reasoningEffort: "low", reasoningFormat: "hidden",
+    }));
+    const m = raw.match(/\{[\s\S]*\}/);   // pull out the JSON object
+    raw = m ? m[0] : raw;
+  }
   let parsed: Partial<ExtractedJDFields>;
 
   try {
@@ -294,11 +257,22 @@ Job description:
     niceToHaveSkills: Array.isArray(parsed.niceToHaveSkills)
       ? parsed.niceToHaveSkills.slice(0, 8).map(String)
       : [],
-    locations: cleanLocations([
-      ...(Array.isArray(parsed.locations) ? parsed.locations.map(String) : []),
-      ...extractLocationsFromJD(jdText),
-    ]),
+    locations: groundLocations(parsed.locations, jdText),
   };
+}
+
+const JD_CACHE_TTL_MS = 60 * 60 * 1000;
+const JD_CACHE_MAX = 50;
+const jdCache = new Map<string, { at: number; value: ExtractedJDFields }>();
+
+async function extractJDFieldsForSearch(jdText: string): Promise<ExtractedJDFields> {
+  const key = createHash("sha256").update(jdText).digest("hex");
+  const hit = jdCache.get(key);
+  if (hit && Date.now() - hit.at < JD_CACHE_TTL_MS) return hit.value;
+  const value = await extractJDFieldsUncached(jdText);
+  if (jdCache.size >= JD_CACHE_MAX) jdCache.delete(jdCache.keys().next().value as string);
+  jdCache.set(key, { at: Date.now(), value });
+  return value;
 }
 
 interface EnrichedCandidate {
@@ -346,146 +320,68 @@ function extractProfileSource(candidate: WebCandidate): string {
 async function enrichBatchWithGroq(
   candidates: WebCandidate[],
   allSkills: string[],
+  isRetry = false,
 ): Promise<WebCandidate[]> {
   if (!candidates.length || !getProviderKeys("groq").length) {
     return candidates; // enrichment is optional — degrade gracefully with no Groq key configured
   }
 
-  const input = candidates.map((candidate, index) => ({
-    index,
-    nameFromSearch: candidate.name,
-    titleFromSearch: candidate.rawTitle || candidate.title,
-    companyFromSearch: candidate.company,
-    locationFromSearch: candidate.location,
-    profileText: extractProfileSource(candidate),
-    url: candidate.url,
-    matchedSkills: candidate.matchedSkills,
-    skillsText: extractSkillsSource(candidate),
-  }));
+  const input = candidates.map((c, i) => {
+    const profile = extractProfileSource(c);
+    const skills = extractSkillsSource(c);
+    // profile and skills text come from the same raw snippet — don't send the overlap twice
+    const text = profile.length < 20 || skills.includes(profile.slice(0, 80))
+      ? skills
+      : `${profile}\n${skills}`;
+    return { i, name: c.name, title: (c.rawTitle || c.title).slice(0, 120), co: c.company, loc: c.location, text };
+  });
 
-  const prompt = `You are an expert technical recruiter and profile information normalizer.
+  const skillList = allSkills.join(", ");
+  const prompt = `You normalize recruiter search results into clean candidate profiles. Output ONLY JSON.
+Use only the given fields; never invent facts. Judge each candidate independently; keep "i" unchanged.
+Per candidate:
+- name: real person's name from the data. Never a job title, emojis, company or role word ("developer","engineer","manager","software"...). Unsure -> "Unknown Candidate" + low nameConfidence.
+- title: cleaned job title (e.g. "React JS Developer | Software Engineer at ABC" -> "React.js Developer"). A company name alone is never a title; infer from text or use "Professional". Never output placeholder text.
+- company: current company only if supported. location: only if stated.
+- summary: 1-2 factual third-person sentences: what they do, relevant tech, role relevance. Don't copy activity-feed language ("liked this","excited to share"); if only feed noise, keep it short/generic and lower confidence. No invented years, employers, projects, degrees, seniority or locations.
+- matchedSkills: subset of [${skillList}] supported by the candidate's text (clear synonyms ok). None supported -> []. Never add skills outside this list, even related ones.
+- allSkills: every skill/tech/tool/language/framework explicitly stated in text for THIS candidate (max 20, short common names, no soft skills/titles, ignore activity feeds/other people's posts). Not limited to the list above.
+- confidence 0-1: how sure you are of the normalization. nameConfidence 0-1: how sure "name" is a real person.
+- isValidCandidate=false (+ short rejectionReason) if the result is not an individual's profile: job listing/job board, company/hashtag/aggregator page, recruiter hiring post, or no identifiable person. Else true.
+Return: {"candidates":[{"i":0,"name":"","title":"","company":"","location":"","summary":"","experienceYears":null,"matchedSkills":[],"allSkills":[],"confidence":0,"isValidCandidate":true,"nameConfidence":0}]}
 
-You are given search-engine results for potential candidates.
-
-Your job is to transform each search result into a clean, professional candidate profile — OR flag it as not a real candidate.
-
-IMPORTANT RULES:
-
-1. Do NOT invent information.
-2. Only use information explicitly present in the supplied title, profileText, URL, or existing extracted fields.
-3. If the person's real name cannot be determined with reasonable confidence, return "Unknown Candidate" and set nameConfidence low.
-4. Never use a job title as a person's name.
-5. Never use a company name as a person's name.
-6. Do not treat words like "developer", "engineer", "manager", "software", "profile", etc. as names.
-7. Prefer a person's name explicitly appearing in the search result.
-8. LinkedIn URLs may contain a person's name, but only use the URL slug as a name when it is clearly a human name.
-9. Clean up job titles. For example:
-   "React JS Developer | Software Engineer at ABC"
-   should become something like:
-   "React.js Developer"
-   A company name alone (e.g. "Wipro", "TCS") is NEVER a valid job title — if that's all you have, infer the likely title from profileText instead, or leave it generic (e.g. "Professional") only if profileText supports it. NEVER output placeholder text like "Cleaned title not available" — if you truly cannot determine a title, just output "Professional".
-10. Extract the current company only when supported by the source.
-11. Write a concise, professional recruiter-style summary — 1-2 sentences, third person, factual. Never copy or lightly reword social-media "activity feed" language (e.g. "liked this", "exploring life", "excited to share"). If the only available text is feed noise with no real bio, keep the summary short and generic based on title/company/skills only, and lower confidence accordingly.
-12. The summary should explain:
-    - what the candidate does
-    - their relevant technical experience
-    - important matching technologies
-    - role relevance
-13. Do not claim years of experience unless supported by the source.
-14. Do not invent employers, projects, degrees, skills, seniority, or locations.
-15. matchedSkills MUST be a subset of this EXACT list — do not include ANY skill, technology,
-    or term that is not verbatim (or a clear synonym) of an item in this list, even if something
-    else appears in the candidate's bio/profile. If none of these skills are supported by the
-    candidate's information, return an empty array. Do not substitute similar-sounding or
-    generically "related" skills — e.g. if the allowed list is marketing skills, do NOT return
-    programming languages or frameworks, and vice versa:
-    ${JSON.stringify(allSkills)}
-16. confidence must represent how confident you are in identifying/normalizing the profile from the source.
-17. QUALITY GATE — set "isValidCandidate": false (and give a short "rejectionReason") when the result is NOT an actual individual candidate profile, for example:
-    - It's a job listing / job board page ("Jobs Openings", "Active Jobs", "Hiring", "Apply Now" pages)
-    - It's a company page, hashtag feed, or aggregator page with no identifiable individual
-    - The "candidate" is actually a recruiter's hiring post with no personal profile info
-    - No real name can be identified at all
-    Otherwise set "isValidCandidate": true.
-18. "nameConfidence" (0-1) reflects specifically how sure you are the "name" field is a real person's name (separate from overall "confidence").
-19. Return ONLY valid JSON.
-20. Preserve the candidate index exactly.
-21. Evaluate EACH candidate independently based ONLY on their own profileText/title/company —
-    never reuse the same matchedSkills, title, or summary across multiple candidates unless
-    their source material genuinely supports identical output.
-22. "allSkills": list EVERY professional skill, technology, tool, language, framework or database
-     that skillsText explicitly states for THIS candidate (headline, skills, experience, description).
-     - Only skills literally present in skillsText. Do not infer related or implied skills.
-     - Ignore anything under activity feeds, "liked by", or other people's posts.
-     - Use short common names ("Python", "PostgreSQL", "AWS", "Django REST Framework").
-     - Max 25, no duplicates, no soft skills ("leadership", "management"), no job titles.
-     - This list is NOT limited to the JD skills in rule 15; rule 15 applies only to matchedSkills.
-
-The skills being searched for are:
-
-${JSON.stringify(allSkills)}
-
-Return exactly this structure:
-
-{
-  "candidates": [
-    {
-      "index": 0,
-      "name": "string",
-      "title": "string",
-      "company": "string",
-      "location": "string",
-      "summary": "string",
-      "experienceYears": null,
-      "matchedSkills": [],
-      "allSkills": [],
-      "confidence": 0,
-      "isValidCandidate": true,
-      "nameConfidence": 0,
-      "rejectionReason": ""
-    }
-  ]
-}
-
-Candidate search results:
-
-${JSON.stringify(input, null, 2)}
-`;
+Results:
+${JSON.stringify(input)}`;
 
   try {
-    const raw = await groqGenerate(prompt, {
-      ...getCentralGroqKeys(),
-      model: "openai/gpt-oss-120b",
-      temperature: 0.1,
-      maxTokens: 4000, // a batch is ENRICH_BATCH_SIZE candidates now, not a whole page
-      reasoningFormat: "hidden",
-      responseFormat: {
-        type: "json_object",
-      },
-    });
+    const { raw, record } = await trackedGroq("candidate_enrichment", prompt, {
+      ...getCentralGroqKeys(), model: "openai/gpt-oss-120b", temperature: 0.1, maxTokens: 4000,
+      reasoningFormat: "hidden", responseFormat: { type: "json_object" },
+    }, candidates.length);
 
-    const parsed = JSON.parse(raw);
-
-    if (!Array.isArray(parsed?.candidates)) {
-      throw new Error("Groq returned an unexpected response shape (no candidates array)");
+    let items: Array<Record<string, any>>;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed?.candidates)) throw new Error("no candidates array");
+      items = parsed.candidates;
+    } catch {
+      items = salvageCandidates(raw);
+      if (items.length === 0) throw new Error("Groq returned malformed JSON and nothing was recoverable");
     }
+    record.candidatesOut = items.length;
 
     const enrichmentMap = new Map<number, EnrichedCandidate>();
 
-    for (const item of parsed.candidates) {
-      if (
-        typeof item?.index !== "number" ||
-        !candidates[item.index]
-      ) {
-        continue;
-      }
+    for (const item of items) {
+      const idx = typeof item?.i === "number" ? item.i : item?.index;
+      if (typeof idx !== "number" || !candidates[idx] || enrichmentMap.has(idx)) continue;
 
       const rawTitle =
         typeof item.title === "string" && item.title.trim()
           ? item.title.trim()
-          : candidates[item.index].title;
+          : candidates[idx].title;
 
-      enrichmentMap.set(item.index, {
+      enrichmentMap.set(idx, {
         name:
           typeof item.name === "string" && item.name.trim()
             ? item.name.trim()
@@ -499,23 +395,23 @@ ${JSON.stringify(input, null, 2)}
         company:
           typeof item.company === "string"
             ? item.company.trim()
-            : candidates[item.index].company,
+            : candidates[idx].company,
 
         location:
           typeof item.location === "string" && item.location.trim()
             ? item.location.trim()
-            : candidates[item.index].location,
+            : candidates[idx].location,
 
         summary:
           typeof item.summary === "string" && item.summary.trim()
             ? item.summary.trim()
-            : candidates[item.index].snippet,
+            : candidates[idx].snippet,
 
         experienceYears:
           typeof item.experienceYears === "number" &&
             item.experienceYears >= 0
             ? Math.round(item.experienceYears)
-            : candidates[item.index].experienceYears,
+            : candidates[idx].experienceYears,
 
         matchedSkills: sanitizeToAllowedSkills(
           Array.isArray(item.matchedSkills) ? item.matchedSkills.map(String) : [],
@@ -524,7 +420,7 @@ ${JSON.stringify(input, null, 2)}
 
         allSkills: verifySkillsAgainstText(
           Array.isArray(item.allSkills) ? item.allSkills.map(String) : [],
-          extractSkillsSource(candidates[item.index]),
+          extractSkillsSource(candidates[idx]),
         ),
 
         confidence:
@@ -549,17 +445,27 @@ ${JSON.stringify(input, null, 2)}
       });
     }
 
-    const merged = candidates
-      .map((candidate, index) => {
+    const missingIdx = candidates.map((_, i) => i).filter((i) => !enrichmentMap.has(i));
+    let retried: WebCandidate[] = [];
+    if (missingIdx.length > 0 && !isRetry) {
+      try {
+        retried = await enrichBatchWithGroq(missingIdx.map((i) => candidates[i]), allSkills, true);
+      } catch {
+        retried = missingIdx.map((i) => ({ ...candidates[i], enrichmentFailed: true }));
+        bumpMetric("enrichmentFailures", missingIdx.length);
+      }
+    }
+
+    const merged: WebCandidate[] = candidates
+      .map((candidate, index): WebCandidate | null => {
         const enriched = enrichmentMap.get(index);
 
         if (!enriched) {
-          return candidate;
+          if (!isRetry) return null;
+          bumpMetric("enrichmentFailures");
+          return { ...candidate, enrichmentFailed: true };
         }
-
-        if (!enriched.isValidCandidate) {
-          return null;
-        }
+        if (!enriched.isValidCandidate) { bumpMetric("rejectedByValidation"); return null; }
 
         const matchedSkills = sanitizeToAllowedSkills(
           [...candidate.matchedSkills, ...enriched.matchedSkills],
@@ -574,9 +480,10 @@ ${JSON.stringify(input, null, 2)}
           ...candidate,
 
           name:
-            enriched.nameConfidence >= 0.65 && isPlausiblePersonName(enriched.name, { requireFullName: true })
-              ? enriched.name
-              : candidate.name,
+            enriched.nameConfidence >= 0.65 &&
+              isPlausiblePersonName(cleanPersonName(enriched.name), { requireFullName: true })
+              ? cleanPersonName(enriched.name)
+              : cleanPersonName(candidate.name) || candidate.name,
 
           title: enriched.title,
           company: enriched.company,
@@ -589,14 +496,14 @@ ${JSON.stringify(input, null, 2)}
 
           matchedSkills,
 
-          detectedSkills: enriched.allSkills.length > 0 ? enriched.allSkills : candidate.detectedSkills,
+          detectedSkills: [...new Set([...(candidate.detectedSkills ?? []), ...enriched.allSkills])],
 
           missingSkills,
         };
       })
       .filter((c): c is WebCandidate => c !== null);
 
-    return merged;
+    return [...merged, ...retried];
   } catch (error) {
     // Re-throw: the caller (enrichWebCandidatesWithGroq) decides what a failed
     // batch means. Swallowing it here is what used to leave a whole page of raw
@@ -619,15 +526,82 @@ interface EnrichmentResult {
   /** Why (first failure), for the warning shown to the recruiter. */
   error?: string;
 }
+type KnownKey = { type: "LINKEDIN_URL" | "GITHUB_URL" | "PORTFOLIO_URL" | "GITHUB_LOGIN"; value: string; minTrust: number };
+
+function knownProfileKey(c: WebCandidate): KnownKey | null {
+  if (c.provider === "github") {
+    const login = (c.rawProvider as { login?: string } | undefined)?.login;
+    return login ? { type: "GITHUB_LOGIN", value: login.toLowerCase(), minTrust: 3 } : null;
+  }
+  if (c.provider === "tavily" || c.provider === "exa" || c.provider === "serper") {
+    if (!c.url) return null;
+    const src = detectSource(c.url);
+    const type = src === "linkedin" ? "LINKEDIN_URL" : src === "github" ? "GITHUB_URL" : "PORTFOLIO_URL";
+    return { type, value: normalizeProfileUrl(c.url), minTrust: 2 };
+  }
+  return null;
+}
+
+async function splitAlreadyEnriched(candidates: WebCandidate[], allSkills: string[]) {
+  const keys = candidates.map(knownProfileKey);
+  const wanted = keys.filter((k): k is KnownKey => k !== null);
+  if (!wanted.length) return { known: [] as WebCandidate[], unknown: candidates };
+  try {
+    const cutoff = new Date(Date.now() - FRESHNESS_WINDOW_MS);
+    const rows = await db.candidateIdentity.findMany({
+      where: {
+        OR: wanted.map((k) => ({ type: k.type, value: k.value })),
+        candidate: { lastSeenAt: { gte: cutoff } },
+      },
+      select: {
+        type: true, value: true,
+        candidate: {
+          select: {
+            fullName: true, currentTitle: true, currentCompany: true, summary: true, location: true,
+            experienceYears: true, profileTrustScore: true, skills: { select: { skill: true } },
+          }
+        },
+      },
+    });
+    const byKey = new Map(rows.map((r) => [`${r.type}|${r.value}`, r.candidate]));
+    const known: WebCandidate[] = [];
+    const unknown: WebCandidate[] = [];
+    candidates.forEach((c, i) => {
+      const k = keys[i];
+      const row = k ? byKey.get(`${k.type}|${k.value}`) : undefined;
+      if (!k || !row || row.profileTrustScore < k.minTrust || !row.fullName || looksRawSummary(row.summary)) { unknown.push(c); return; }
+      const dbSkills = new Set(row.skills.map((s) => s.skill));
+      const matchedSkills = sanitizeToAllowedSkills(
+        [...c.matchedSkills, ...allSkills.filter((s) => dbSkills.has(canonicalSkill(s)))], allSkills);
+      known.push({
+        ...c,
+        name: row.fullName,
+        title: row.currentTitle ?? c.title,
+        company: row.currentCompany ?? c.company,
+        snippet: (row.summary ?? c.snippet).slice(0, 350),
+        location: row.location ?? c.location,
+        experienceYears: c.experienceYears ?? row.experienceYears ?? undefined,
+        matchedSkills,
+        missingSkills: allSkills.filter((s) => !matchedSkills.includes(canonicalSkill(s))),
+        detectedSkills: [...new Set([...(c.detectedSkills ?? []), ...dbSkills])],
+      });
+    });
+    bumpMetric("skippedEnrichmentKnown", known.length);
+    return { known, unknown };
+  } catch (e) {
+    console.warn("Known-profile lookup failed, enriching everyone:", e instanceof Error ? e.message : e);
+    return { known: [], unknown: candidates };
+  }
+}
 
 async function enrichWebCandidatesWithGroq(
-  candidates: WebCandidate[],
-  allSkills: string[],
+  all: WebCandidate[], allSkills: string[]
 ): Promise<EnrichmentResult> {
-  if (!candidates.length || !getProviderKeys("groq").length) {
-    return { candidates, failed: 0 }; // enrichment is optional — degrade gracefully with no Groq key configured
-  }
-
+  if (!all.length || !getProviderKeys("groq").length) return { candidates: all, failed: 0 };
+  const { known, unknown: candidates } = REUSE_ENRICHED_PROFILES
+    ? await splitAlreadyEnriched(all, allSkills)
+    : { known: [] as WebCandidate[], unknown: all };
+  if (!candidates.length) return { candidates: known, failed: 0 };
   const out: WebCandidate[] = [];
   let failed = 0;
   let firstError: string | undefined;
@@ -650,7 +624,7 @@ async function enrichWebCandidatesWithGroq(
       firstError ??= message;
       failed += batch.length;
       out.push(...batch.map((c) => ({ ...c, enrichmentFailed: true })));
-
+      bumpMetric("enrichmentFailures", batch.length);
       // Every key is rate-limited / out of quota: the remaining batches would
       // fail identically, so don't hammer Groq — mark them and move on.
       const status = (error as { status?: number })?.status;
@@ -658,7 +632,7 @@ async function enrichWebCandidatesWithGroq(
     }
   }
 
-  return { candidates: out, failed, error: firstError };
+  return { candidates: [...known, ...out], failed, error: firstError };
 }
 
 // One-line, human wording for the banner shown on the results page.
@@ -717,11 +691,7 @@ function buildPDLQuery(
       `(${locTerms.map((l) => `location_name LIKE '%${l.replace(/'/g, "''")}%'`).join(" OR ")})`,
     );
   }
-  if (locTerms.length > 0) {
-    conditions.push(
-      `(${locTerms.map((l) => `location_name LIKE '%${l.replace(/'/g, "''")}%'`).join(" OR ")})`,
-    );
-  }
+
   if (jobTitle.trim()) {
     const cleanTitle = jobTitle.toLowerCase()
       .replace(/\b(senior|sr|junior|jr|lead|staff|principal|associate|mid|entry)\b/g, "")
@@ -982,8 +952,8 @@ function isUsefulWebResult(url: string, title: string, snippet: string): boolean
 const NAME_RE = /^([A-Z][a-zÀ-ÿ'-]+(?:\s+[A-Z][a-zÀ-ÿ'-]+){1,3})\s*[-–|·]/;
 const PERSON_SEGMENT_RE = /^[A-Z][a-zÀ-ÿ'.-]+(?:\s+[A-Z][a-zÀ-ÿ'.-]+){1,3}$/;
 
-function extractName(title: string, snippet: string, url = ""): string {
-  const cleanTitle = title
+function extractNameRaw(title: string, snippet: string, url = ""): string {
+  const cleanTitle = cleanPersonName(title)
     .replace(/\.(pdf|docx?)\b/gi, " ")
     .replace(/\b(resume|curriculum vitae|cv|profile|portfolio)\b/gi, " ")
     .replace(/\s+/g, " ")
@@ -1004,6 +974,9 @@ function extractName(title: string, snippet: string, url = ""): string {
   return nameFromLinkedInUrl(url) ?? UNKNOWN_NAME;
 }
 
+function extractName(title: string, snippet: string, url = ""): string {
+  return cleanPersonName(extractNameRaw(title, snippet, url)) || UNKNOWN_NAME;
+}
 
 function webResultToCandidate(
   r: RawResult, i: number, allSkills: string[], provider: Provider
@@ -1077,12 +1050,12 @@ function simplifyForSerper(q: string): string {
   return q.replace(/[()]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-async function searchSerper(query: string, apiKey: string, _geoBias = true): Promise<RawResult[]> {
+async function searchSerper(query: string, apiKey: string, _geoBias = true, serpPage = 1): Promise<RawResult[]> {
   const call = (q: string) =>
     fetch("https://google.serper.dev/search", {
       method: "POST",
       headers: { "X-API-KEY": apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({ q, num: WEB_SEARCH_POOL_SIZE, gl: "in", hl: "en", location: "India" }),
+      body: JSON.stringify({ q, num: 10, page: serpPage, gl: "in", hl: "en" }),
     });
 
   const simple = simplifyForSerper(query);
@@ -1136,7 +1109,7 @@ const MAX_PAGES: Record<Provider, number> = {
   db: 5,
 };
 
-// Per-page pool sizes (candidates requested per provider call).
+// ted per prPer-page pool sizes (candidates requesovider call).
 const WEB_SEARCH_POOL_SIZE = 15;
 const GITHUB_POOL_SIZE = 15;
 const PDL_PAGE_SIZE = 5;
@@ -1242,6 +1215,77 @@ async function dropSeenWebResults(
     return { kept: results, skipped: 0 };
   }
 }
+// skill -> share of stored candidates that have it (0..1). Cached 10 min.
+let genericCache: { at: number; map: Map<string, number> } | null = null;
+
+async function skillGenericness(): Promise<Map<string, number>> {
+  if (genericCache && Date.now() - genericCache.at < 10 * 60_000) return genericCache.map;
+  const map = new Map<string, number>();
+  try {
+    const total = await db.candidate.count();
+    if (total >= 50) { // too little data -> no signal, tier order decides
+      // adjust the model name to your Prisma schema (e.g. candidateSkill)
+      const rows = await db.candidateSkill.groupBy({ by: ["skill"], _count: { skill: true } });
+      rows.forEach((r) => map.set(r.skill, r._count.skill / total));
+    }
+  } catch { /* fail open */ }
+  genericCache = { at: Date.now(), map };
+  return map;
+}
+
+async function pickSerperTerms(jobTitle: string, all: string[], max = 2): Promise<string[]> {
+  const titleN = ` ${normalize(jobTitle)} `;
+  const inTitle = (s: string) => aliasesFor(s).some((a) => titleN.includes(` ${a} `));
+  const generic = await skillGenericness();
+
+  const candidates = all.filter((s) => !inTitle(s));
+  const pool = candidates.length ? candidates : all;
+  return pool
+    .map((s, tier) => ({ s, tier, g: generic.get(canonicalSkill(s)) ?? 0 }))
+    // generic skills (>40% of DB) sink; otherwise keep recruiter priority order
+    .sort((a, b) => Number(a.g > 0.4) - Number(b.g > 0.4) || a.tier - b.tier)
+    .slice(0, max)
+    .map((x) => x.s);
+}
+const WEAK_SKILLS = new Set(["html", "css", "git", "sql", "rest api"]);
+
+// 1-2 distinctive skills only. Skills already implied by the title ("frontend"
+// implies html/css) just make the Google query more restrictive.
+function serperSkillTerms(jobTitle: string, all: string[]): string[] {
+  const titleN = ` ${normalize(jobTitle)} `;
+  const inTitle = (s: string) => aliasesFor(s).some((a) => titleN.includes(` ${a} `));
+  const strong = all.filter((s) => !WEAK_SKILLS.has(s) && !inTitle(s));
+  return (strong.length ? strong : all.filter((s) => !inTitle(s))).slice(0, 2);
+}
+
+const SERPER_DEFAULT_LOCS = ["India", "Bengaluru", "Hyderabad", "Pune", "Chennai", "Mumbai", "Delhi"];
+const SERPER_VARIANTS = 3;
+
+function buildSerperQueries(
+  page: number, jobTitle: string, terms: string[], locations: string[],
+): { q: string; page: number }[] {
+  const locs = locations.length ? locations : SERPER_DEFAULT_LOCS;
+  const loc = locs[page % locs.length];
+  const variant = Math.floor(page / locs.length) % SERPER_VARIANTS;
+  // after every location x variant combo is used, go deeper into Google's results
+  const serpPage = Math.floor(page / (locs.length * SERPER_VARIANTS)) + 1;
+
+  const locExpr = `(${expandLocation(loc).map((l) => `"${l}"`).join(" OR ")})`;
+  const skills = terms.join(" ");
+
+  const qs =
+    variant === 0 ? [
+      `site:linkedin.com/in "${jobTitle}" ${skills} ${locExpr}`,
+      `${jobTitle} ${skills} ${locExpr} resume OR portfolio -jobs -hiring`,
+    ] : variant === 1 ? [
+      `site:linkedin.com/in ${jobTitle} ${locExpr}`,
+      `site:linkedin.com/in ${skills} developer ${locExpr}`,
+    ] : [
+      `site:linkedin.com/in "${jobTitle}" ${locExpr}`,
+      `site:linkedin.com/in ${jobTitle} ${terms[0] ?? ""} ${locExpr}`,
+    ];
+  return qs.map((q) => ({ q: q.replace(/\s+/g, " ").trim(), page: serpPage }));
+}
 
 async function runWebSearch(
   provider: "tavily" | "exa" | "serper",
@@ -1249,45 +1293,77 @@ async function runWebSearch(
   mandatorySkills: string[],
   mustHaveSkills: string[],
   niceToHaveSkills: string[],
-  ctx: { page: number; seenContext?: string; locations?: string[] },
+  ctx: { page: number; seenContext?: string; locations?: string[], requestSeen?: Set<string> },
 ): Promise<PageFetchResult> {
   const locations = ctx.locations ?? [];
   const geoBias = locations.length === 0;
   const skills = [...new Set([...mandatorySkills, ...mustHaveSkills])].slice(0, 4).join(" ");
   const allSkills = getAllJDSkills(mandatorySkills, mustHaveSkills, niceToHaveSkills);
 
-  const queries = buildWebQueries(ctx.page, jobTitle, skills, locations);
-  const run = provider === "tavily" ? searchTavily : provider === "exa" ? searchExa : searchSerper;
+  const isSerper = provider === "serper";
+  const terms = isSerper ? await pickSerperTerms(jobTitle, allSkills) : [];
+  const serperJobs = isSerper ? buildSerperQueries(ctx.page, jobTitle, terms, locations) : [];
+  const queries = isSerper
+    ? serperJobs.map((j) => j.q)
+    : buildWebQueries(ctx.page, jobTitle, skills, locations);
 
   const merged = await withKeyFailover(provider, async (apiKey) => {
-    const settled = await Promise.allSettled(queries.map((q) => run(q, apiKey, geoBias)));
+    const settled = await Promise.allSettled(
+      isSerper
+        ? serperJobs.map((j) => searchSerper(j.q, apiKey, true, j.page))
+        : queries.map((q) => (provider === "tavily" ? searchTavily : searchExa)(q, apiKey, geoBias)),
+    );
     if (!settled.some((r) => r.status === "fulfilled")) {
-      // Re-throw the first rejection so withKeyFailover can read its status
-      // and decide whether to fail over to the next key.
       const err = settled.find((r) => r.status === "rejected") as PromiseRejectedResult;
       throw err?.reason ?? new Error("Search failed");
     }
+
     const seen = new Set<string>();
     const out: RawResult[] = [];
     for (const r of settled) {
       if (r.status !== "fulfilled") continue;
       for (const item of r.value) {
-        if (item.url && !seen.has(item.url)) { seen.add(item.url); out.push(item); }
+        const k = normalizeProfileUrl(item.url);
+        if (item.url && !seen.has(k)) { seen.add(k); out.push(item); }
       }
     }
+
+    // ───── NEW: adaptive relaxation (Serper only) ─────
+    if (isSerper && out.length < 6 && terms.length > 0) {
+      const relaxed = buildSerperQueries(ctx.page, jobTitle, [], locations); // title + location only
+      const extra = await Promise.allSettled(relaxed.map((j) => searchSerper(j.q, apiKey, true, j.page)));
+      for (const r of extra) {
+        if (r.status !== "fulfilled") continue;
+        for (const item of r.value) {
+          const k = normalizeProfileUrl(item.url);
+          if (item.url && !seen.has(k)) { seen.add(k); out.push(item); }
+        }
+      }
+    }
+    // ───────────────────────────────────────────────
+
     return out;
   });
+  console.info(`[web:${provider}] page=${ctx.page} queries=${JSON.stringify(queries)} raw=${merged.length}`);
 
   const useful = merged.filter((r) => isUsefulWebResult(r.url, r.title, r.snippet));
   // Drop people already shown BEFORE enrichment, so a repeat search spends
   // Groq tokens only on candidates it can actually show.
   const { kept, skipped } = await dropSeenWebResults(useful, ctx.seenContext);
+  const unique = kept.filter((r) => {
+    const k = normalizeProfileUrl(r.url);
+    if (ctx.requestSeen?.has(k)) return false;
+    ctx.requestSeen?.add(k);
+    return true;
+  });
+  bumpMetric("duplicatesRemoved", kept.length - unique.length);
   const rescore = (c: WebCandidate) => ({
     ...c,
     relevanceScore: scoreWebCandidate(c, jobTitle, mandatorySkills, mustHaveSkills, niceToHaveSkills),
   });
+  console.info(`[web:${provider}] useful=${useful.length} afterSeen=${kept.length} unique=${unique.length}`);
 
-  let candidates = kept
+  let candidates = unique
     .map((r, i) => rescore(webResultToCandidate(r, i, allSkills, provider)))
     .sort((a, b) => b.relevanceScore - a.relevanceScore)
     .slice(0, WEB_SEARCH_POOL_SIZE);
@@ -1295,20 +1371,25 @@ async function runWebSearch(
   let warning: string | undefined;
   if (getProviderKeys("groq").length > 0) {
     const enriched = await enrichWebCandidatesWithGroq(candidates, allSkills);
+    console.info(`[web:${provider}] afterEnrich=${candidates.length} failed=${candidates.filter(c => c.enrichmentFailed).length}`);
     candidates = enriched.candidates.map(rescore);
     warning = enrichmentWarning(enriched);
   }
 
-  return { candidates, totalFound: merged.length, skippedAsSeen: skipped, warning, exhausted: locations.length > 0 && ctx.page + 1 >= locations.length * WEB_QUERY_VARIANTS, };
+  return {
+    candidates, totalFound: merged.length, skippedAsSeen: skipped, warning, exhausted: isSerper
+      ? merged.length === 0
+      : locations.length > 0 && ctx.page + 1 >= locations.length * WEB_QUERY_VARIANTS,
+  };
 }
 
-// ─── GitHub: dynamic query planning via Groq ───────────────────────────────
-const GITHUB_VALID_LANGUAGES = new Set([
-  "javascript", "typescript", "python", "java", "c", "c++", "c#", "go", "rust",
-  "ruby", "php", "swift", "kotlin", "dart", "scala", "r", "matlab", "perl",
-  "haskell", "elixir", "clojure", "shell", "powershell", "html", "css", "vue",
-  "jupyter notebook", "dockerfile", "solidity", "objective-c", "lua", "groovy", "julia",
-]);
+// // ─── GitHub: dynamic query planning via Groq ───────────────────────────────
+// const GITHUB_VALID_LANGUAGES = new Set([
+//   "javascript", "typescript", "python", "java", "c", "c++", "c#", "go", "rust",
+//   "ruby", "php", "swift", "kotlin", "dart", "scala", "r", "matlab", "perl",
+//   "haskell", "elixir", "clojure", "shell", "powershell", "html", "css", "vue",
+//   "jupyter notebook", "dockerfile", "solidity", "objective-c", "lua", "groovy", "julia",
+// ]);
 
 interface GitHubLanguagePlan {
   language: string;
@@ -1320,90 +1401,40 @@ interface GitHubQueryPlan {
   keywords: string[];
 }
 
+// Canonical skill (see SKILL_ALIASES in skillCatalog) -> GitHub repo language.
+const SKILL_TO_GH_LANGUAGE: Record<string, string> = {
+  javascript: "javascript", react: "javascript", "react native": "javascript", nodejs: "javascript",
+  express: "javascript", jquery: "javascript", redux: "javascript", vue: "javascript",
+  jest: "javascript", cypress: "javascript",
+  typescript: "typescript", nextjs: "typescript", angular: "typescript",
+  python: "python", django: "python", flask: "python", fastapi: "python", celery: "python",
+  pandas: "python", numpy: "python", tensorflow: "python", pytorch: "python", "scikit learn": "python",
+  java: "java", "spring boot": "java", kotlin: "kotlin", swift: "swift", flutter: "dart",
+  php: "php", laravel: "php", golang: "go", "ruby on rails": "ruby", dotnet: "c#",
+};
+// Too generic to be a useful bio search on their own.
+const WEAK_GH_KEYWORDS = new Set(["html", "css", "git", "sql", "rest api", "ci/cd", "linux", "microservices"]);
+
 async function planGitHubQuery(
-  jobTitle: string,
-  mandatorySkills: string[],
-  mustHaveSkills: string[],
-  niceToHaveSkills: string[],
+  _jobTitle: string,
+  mandatorySkills: string[], mustHaveSkills: string[], niceToHaveSkills: string[],
 ): Promise<GitHubQueryPlan> {
+  // getAllJDSkills keeps mandatory -> must -> nice order, so the 3-language / 4-keyword
+  // caps below keep the highest-priority skills.
   const allSkills = getAllJDSkills(mandatorySkills, mustHaveSkills, niceToHaveSkills);
+  const byLang = new Map<string, string[]>();
+  const keywords: string[] = [];
+  const weak: string[] = [];
 
-  const prompt = `You are building GitHub user-search queries for a recruiter.
-
-Role: "${jobTitle}"
-Skills: ${JSON.stringify(allSkills)}
-
-GitHub user search only supports:
-- "language:X" — a repo-language qualifier, X must be a REAL programming language (e.g. "javascript", "python"). Only technical/programming roles should ever get language entries.
-- free-text keywords matched loosely against bio/name/company. Each additional word narrows results (AND logic), so keywords must be searched ONE AT A TIME, never combined into a single multi-word query.
-
-Task:
-1. "languages": ONLY if the role/skills are programming-related, map each skill that has
-   an underlying GitHub repo language to that language — e.g. React/Redux/Next.js/Node/Express/
-   Angular/Vue -> "javascript" and/or "typescript"; Django/Flask -> "python"; Spring -> "java".
-   Merge skills that map to the same language into ONE entry: {"language": "...", "skills": [...]}.
-   Max 3 entries. If the role is NOT programming-related (e.g. marketing, sales, design, HR,
-   finance, operations), return an EMPTY languages array — do not force-fit a language.
-2. "keywords": up to 4 short (1-2 word) high-signal bio search terms drawn directly from the
-   role and skills list — e.g. for a marketing role: "seo", "content marketing", "digital
-   marketing". For a technical role, use this for skills with no language equivalent (e.g.
-   "aws", "docker", "testing"). Never include generic filler words like "developer",
-   "engineer", "experience", "professional". Every keyword must correspond to something
-   actually in the role/skills list above — do not invent unrelated terms.
-
-Return ONLY valid JSON, nothing else:
-{"languages": [{"language": "string", "skills": ["string"]}], "keywords": ["string"]}`;
-
-  try {
-    const raw = await groqGenerate(prompt, {
-      ...getCentralGroqKeys(),
-      model: "openai/gpt-oss-20b",
-      temperature: 0.1,
-      maxTokens: 400,
-      reasoningFormat: "hidden",
-      responseFormat: { type: "json_object" },
-    });
-    const parsed = JSON.parse(raw);
-
-    const languages: GitHubLanguagePlan[] = Array.isArray(parsed.languages)
-      ? parsed.languages
-        .map((entry: unknown) => {
-          const e = entry as { language?: unknown; skills?: unknown };
-          return {
-            language: String(e?.language ?? "").toLowerCase().trim(),
-            skills: Array.isArray(e?.skills)
-              ? sanitizeToAllowedSkills(e.skills.map(String), allSkills)
-              : [],
-          };
-        })
-        .filter((e: GitHubLanguagePlan) => GITHUB_VALID_LANGUAGES.has(e.language) && e.skills.length > 0)
-        .slice(0, 3)
-      : [];
-
-    const keywords = Array.isArray(parsed.keywords)
-      ? [...new Set(parsed.keywords.map((k: unknown) => String(k).trim().toLowerCase()).filter(Boolean))].slice(0, 4) as string[]
-      : [];
-
-    if (languages.length === 0 && keywords.length === 0) {
-      throw new Error("Empty plan");
-    }
-    return { languages, keywords };
-  } catch (error) {
-    console.error("GitHub query planning failed, using fallback:", error instanceof Error ? error.message : error);
-    const naiveLangMap: Record<string, string> = {
-      javascript: "javascript", typescript: "typescript", react: "javascript",
-      nextjs: "typescript", nodejs: "javascript", angular: "typescript", vue: "javascript",
-      python: "python", java: "java",
-    };
-    const byLang = new Map<string, string[]>();
-    for (const s of allSkills) {
-      const lang = naiveLangMap[canonicalSkill(s)];
-      if (lang) byLang.set(lang, [...(byLang.get(lang) ?? []), s]);
-    }
-    const languages = [...byLang.entries()].map(([language, skills]) => ({ language, skills }));
-    const keywords = allSkills.filter((s) => !naiveLangMap[canonicalSkill(s)]).slice(0, 4);
-    return { languages, keywords };
+  for (const s of allSkills) {
+    const lang = SKILL_TO_GH_LANGUAGE[s];
+    if (lang) byLang.set(lang, [...(byLang.get(lang) ?? []), s]);     // one query per language, skills merged
+    else if (WEAK_GH_KEYWORDS.has(s)) weak.push(s);
+    else keywords.push(s);                                           // skills with a language are never also keywords
   }
+  const languages = [...byLang.entries()].map(([language, skills]) => ({ language, skills })).slice(0, 3);
+  const kw = (keywords.length || languages.length ? keywords : weak).slice(0, 4);
+  return { languages, keywords: kw };
 }
 
 interface GitHubUserSearchItem {
@@ -1484,18 +1515,12 @@ async function fetchGitHubJSON(
 
 }
 
-
-// Outer dispatcher: uses the centralized GITHUB_API_KEYS pool with failover
-// when tokens are configured, and falls back to GitHub's unauthenticated
-// (60/hr) mode when none are — so GitHub search still works out of the box
-// on a fresh deployment, unlike PDL/Tavily/Exa/Serper which hard-require keys.
-// `plan` is computed ONCE per request by the caller (it costs a Groq call) and
-// reused for every page, instead of re-planning on each page.
 interface GitHubPageContext {
   page: number;
   seenContext?: string;
   plan: GitHubQueryPlan;
   locations?: string[];
+  requestSeen?: Set<string>;
 }
 
 async function searchGitHubAPI(
@@ -1545,24 +1570,24 @@ async function runGitHubSearch(
 
   for (const entry of plan.languages) {
     variants.push({
-      q: `type:user location:"${location}" language:${entry.language} repos:>=1`,
+      q: `type:user location:"${loc}" language:${entry.language} repos:>=1`,
       confirmedSkills: entry.skills,
     });
   }
   for (const kw of plan.keywords) {
     variants.push({
-      q: `type:user location:"${location}" ${kw} repos:>=1`,
+      q: `type:user location:"${loc}" ${kw} repos:>=1`,
       confirmedSkills: [kw],
     });
   }
   if (variants.length === 0) {
-    variants.push({ q: `type:user location:"${location}" ${jobTitle} repos:>=1`, confirmedSkills: [] });
+    variants.push({ q: `type:user location:"${loc}" ${jobTitle} repos:>=1`, confirmedSkills: [] });
   }
 
   const settled = await Promise.allSettled(
     variants.map((v) =>
       fetchGitHubJSON(
-        `https://api.github.com/search/users?q=${encodeURIComponent(v.q)}&per_page=${GITHUB_POOL_SIZE}&page=${ghPage} &sort=repositories&order=desc`,
+        `https://api.github.com/search/users?q=${encodeURIComponent(v.q)}`,
         headers,
       ).then((result) => ({
         data: result.data,
@@ -1660,17 +1685,23 @@ async function runGitHubSearch(
 
   // Skip people already shown for this context BEFORE spending a profile
   // fetch (GitHub core API quota) and a Groq enrichment slot on them.
-  let unseenItems = items;
+  let freshItems = items;
+  if (ctx.requestSeen) {
+    freshItems = items.filter((i) => !ctx.requestSeen!.has(i.login.toLowerCase()));
+    bumpMetric("duplicatesRemoved", items.length - freshItems.length);
+    freshItems.forEach((i) => ctx.requestSeen!.add(i.login.toLowerCase()));
+  }
+  let unseenItems = freshItems;
   let skippedAsSeen = 0;
-  if (ctx.seenContext && items.length > 0) {
+  if (ctx.seenContext && freshItems.length > 0) {
     try {
       const alreadySeen = await findRecentlySeenIdentityValues(
         "GITHUB_LOGIN",
-        items.map((i) => i.login.toLowerCase()),
+        freshItems.map((i) => i.login.toLowerCase()),
         ctx.seenContext,
       );
-      unseenItems = items.filter((i) => !alreadySeen.has(i.login.toLowerCase()));
-      skippedAsSeen = items.length - unseenItems.length;
+      unseenItems = freshItems.filter((i) => !alreadySeen.has(i.login.toLowerCase()));
+      skippedAsSeen = freshItems.length - unseenItems.length;
     } catch (error) {
       console.warn("GitHub seen-login pre-check failed, continuing without it:", error instanceof Error ? error.message : error);
     }
@@ -1707,7 +1738,7 @@ async function runGitHubSearch(
 
       return {
         id: `github-${p.login}`,
-        name: p.name?.trim() || p.login,
+        name: cleanPersonName(p.name) || p.login,
         title: "Professional",
         company: p.company?.replace(/^@/, "").trim() ?? "",
         url: p.html_url,
@@ -1905,6 +1936,16 @@ async function persistCandidates(candidates: WebCandidate[]): Promise<void> {
         candidate.matchedSkills,
         candidate.confirmedSkills ?? [],
         candidate.detectedSkills ?? [],
+        candidate.enrichmentFailed
+          ? {}   // enrichment failed → don't treat raw text as cleaned
+          : {
+            name: candidate.name,
+            title: candidate.title,
+            company: candidate.company,
+            summary: candidate.snippet,
+            location: candidate.location,
+            experienceYears: candidate.experienceYears,
+          },
       );
     } else {
       normalized = normalizeWebCandidate(candidate as any);
@@ -1969,7 +2010,7 @@ async function attachPersistedInfo(candidates: WebCandidate[]): Promise<void> {
 }
 
 // ─── Main handler ──────────────────────────────────────────────────────────────
-export async function POST(req: NextRequest) {
+async function handleSearch(req: NextRequest) {
   try {
     const body = await req.json();
     // API keys are no longer accepted from the client — they come from the
@@ -2082,6 +2123,7 @@ export async function POST(req: NextRequest) {
     // below keys off this, so leaving it unset turns the 30-day rule off.
     const seenContext = freshSearch ? undefined : searchContextHash;
     const excludeSet = new Set<string>(excludeKeys);
+    const requestSeen = new Set<string>();
     // Cursor only matters in fresh mode (nothing else advances the search then).
     // In normal mode, the 30-day "seen" rule already moves the search forward, and
     // the DB provider advances via SQL exclusion, so it always starts at page 0.
@@ -2117,13 +2159,13 @@ export async function POST(req: NextRequest) {
         if (!plan) plan = await planGitHubQuery(finalJobTitle, finalMandatorySkills, finalMustHaveSkills, finalNiceToHaveSkills);
         return searchGitHubAPI(
           finalJobTitle, finalMandatorySkills, finalMustHaveSkills, finalNiceToHaveSkills,
-          { page, seenContext, plan, locations: searchLocations }, DEFAULT_LOCATION
+          { page, seenContext, plan, locations: searchLocations, requestSeen }, DEFAULT_LOCATION
         );
       };
     } else {
       fetchProviderPage = (page) =>
         runWebSearch(provider, finalJobTitle, finalMandatorySkills, finalMustHaveSkills, finalNiceToHaveSkills,
-          { page, seenContext, locations: searchLocations })
+          { page, seenContext, locations: searchLocations, requestSeen })
     }
 
     // Persistence / freshness are additive: if the DB is down the search still
@@ -2131,6 +2173,10 @@ export async function POST(req: NextRequest) {
     let persistenceHealthy = true;
 
     const processPage = async (rawItems: WebCandidate[]): Promise<PageProcessed<WebCandidate>> => {
+      rawItems.forEach((c) => {
+        c.name = cleanPersonName(c.name) || c.name;
+        ensureCleanSummary(c);
+      });
       const notShown = excludeSet.size
         ? rawItems.filter((c) => ![c.candidateId, c.url, c.id].some((k) => k && excludeSet.has(k)))
         : rawItems;
@@ -2140,7 +2186,7 @@ export async function POST(req: NextRequest) {
       const items = notShown.filter(
         (c) => !WEB_PROVIDERS.includes(c.provider) || isPlausiblePersonName(c.name, { requireFullName: true }),
       );
-
+      bumpMetric("rejectedByValidation", notShown.length - items.length);
       let fresh = items;
       let suppressed = 0;
       if (persistenceHealthy) {
@@ -2165,6 +2211,7 @@ export async function POST(req: NextRequest) {
       // Recruiter filters count toward the target, so a strict filter makes
       // the loop page deeper instead of just returning fewer people.
       const filtered = applyCandidateFilters(fresh, filters, canonicalSkill);
+      console.info(`[page] in=${rawItems.length} notShown=${notShown.length} namedOK=${items.length} fresh=${fresh.length} suppressed=${suppressed} accepted=${filtered.candidates.length} filteredOut=${filtered.removed}`);
       return { accepted: filtered.candidates, suppressed, filteredOut: filtered.removed };
     };
 
@@ -2178,8 +2225,7 @@ export async function POST(req: NextRequest) {
       target,
       maxPages,
       startPage: baseStartPage,
-      keyOf: (c) =>
-        c.provider === "db" ? (c.candidateId ?? c.id) : (normalizeProfileUrl(c.url) || c.candidateId || c.id),
+      keyOf: (c) => c.candidateId ?? (normalizeProfileUrl(c.url) || c.id),
       stopWhen: () => !persistenceHealthy,
       processPage,
       fetchPage: async (page) => {
@@ -2222,7 +2268,7 @@ export async function POST(req: NextRequest) {
       [...providerWarnings, gathered.stoppedEarly ? `Stopped fetching more results early: ${gathered.stoppedEarly}` : undefined]
         .filter(Boolean)
         .join(" · ") || undefined;
-
+    setReturned(finalCandidates.length);
     return NextResponse.json({
       candidates: finalCandidates,
       totalFound,
@@ -2244,4 +2290,8 @@ export async function POST(req: NextRequest) {
     console.error("Candidate search error:", message);
     return NextResponse.json({ error: `Search failed: ${message}` }, { status: 500 });
   }
+}
+
+export function POST(req: NextRequest) {
+  return runSearchWithMetrics(() => handleSearch(req));
 }

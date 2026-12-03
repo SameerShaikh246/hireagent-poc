@@ -109,3 +109,22 @@ export function extractLocationsFromJD(text: string): string[] {
   }
   return cleanLocations(found);
 }
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const inText = (hay: string, needle: string) =>
+  new RegExp(`(?<![a-z])${escapeRe(needle)}(?![a-z])`, "i").test(hay);
+
+/** Groq locations, kept only if the JD text actually supports them. */
+export function groundLocations(input: unknown, jdText: string): string[] {
+  return cleanLocations(input).filter((loc) => {
+    if (/[:;\d@]/.test(loc) || loc.split(/\s+/).length > 3) return false;
+    const key = loc.toLowerCase();
+    const variants = new Set<string>([
+      ...expandLocation(key),
+      ...Object.entries(LOCATION_TYPOS)
+        .filter(([, canon]) => canon.toLowerCase() === key)
+        .map(([typo]) => typo),
+    ]);
+    return [...variants].some((v) => inText(jdText, v));
+  });
+}

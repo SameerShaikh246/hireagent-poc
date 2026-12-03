@@ -3,6 +3,9 @@ import { generateSPPdf, setLogoPng } from "@/lib/convert-cv/generateSPPdf";
 import type { ParsedCV, ConvertCVResponse, CandidateOptions } from "@/types";
 import path from "path";
 import fs from "fs";
+import { groqGenerate } from "@/lib/groq";
+import { getProviderKeys, getCentralGroqKeys } from "@/lib/providerKeys";
+
 
 // Load logo once at module init
 (function loadLogo() {
@@ -49,7 +52,7 @@ async function extractText(file: File): Promise<string> {
 // Step 2: Parse CV structure using Groq
 async function parseWithGroq(
   rawText: string,
-  apiKey: string,
+  fallbackKey = ""
 ): Promise<ParsedCV> {
   const prompt = `You are an expert CV parser. Extract structured data from this CV.
 
@@ -87,27 +90,17 @@ CRITICAL Rules — read carefully:
 - DO NOT paraphrase or summarize any text — copy verbatim.
 - DO NOT omit projects — include ALL of them in the array.`;
 
-  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: "openai/gpt-oss-120b", // "llama-3.3-70b-versatile"
-      messages: [{ role: "user", content: prompt }],
-      max_tokens: 4000,
-      temperature: 0.1,
-    }),
+  const keyOptions = getProviderKeys("groq").length
+    ? getCentralGroqKeys()
+    : { apiKey: fallbackKey };
+
+  const raw = await groqGenerate(prompt, {
+    ...keyOptions,
+    model: "openai/gpt-oss-120b",
+    temperature: 0.1,
+    maxTokens: 4000,
+    reasoningFormat: "hidden",
   });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 200)}`);
-  }
-
-  const data = await res.json();
-  const raw = data.choices?.[0]?.message?.content ?? "";
   const cleaned = raw
     .replace(/```(?:json)?\s*/gi, "")
     .replace(/```/g, "")
@@ -127,12 +120,12 @@ CRITICAL Rules — read carefully:
     education: String(p.education ?? ""),
     projects: Array.isArray(p.projects)
       ? p.projects.map((proj: Record<string, unknown>) => ({
-          name: String(proj.name ?? "Untitled Project"),
-          role: String(proj.role ?? "Role"),
-          responsibilities: Array.isArray(proj.responsibilities)
-            ? proj.responsibilities.map(String).filter(Boolean)
-            : [],
-        }))
+        name: String(proj.name ?? "Untitled Project"),
+        role: String(proj.role ?? "Role"),
+        responsibilities: Array.isArray(proj.responsibilities)
+          ? proj.responsibilities.map(String).filter(Boolean)
+          : [],
+      }))
       : [],
     certifications: Array.isArray(p.certifications)
       ? p.certifications.map(String).filter(Boolean)
@@ -145,7 +138,8 @@ export async function POST(req: NextRequest) {
   try {
     const formData = await req.formData();
 
-    const apiKey = ((formData.get("apiKey") as string) ?? "").trim();
+    const fallbackKey = ((formData.get("apiKey") as string) ?? "").trim();
+
     const file = formData.get("cv") as File | null;
 
     const options: CandidateOptions = {
@@ -166,10 +160,11 @@ export async function POST(req: NextRequest) {
         { error: "No CV file uploaded" },
         { status: 400 },
       );
-    if (!apiKey || apiKey.length < 10)
+
+    if (!getProviderKeys("groq").length && fallbackKey.length < 10)
       return NextResponse.json(
-        { error: "Groq API key is required" },
-        { status: 400 },
+        { error: "Groq is not configured on the server. Ask an admin to set GROQ_API_KEYS." },
+        { status: 503 },
       );
 
     const ext = "." + file.name.split(".").pop()!.toLowerCase();
@@ -192,7 +187,7 @@ export async function POST(req: NextRequest) {
         { status: 422 },
       );
 
-    const parsed = await parseWithGroq(rawText, apiKey);
+    const parsed = await parseWithGroq(rawText, fallbackKey);
 
     const pdfBytes = await generateSPPdf(parsed, options);
     const pdfBase64 = Buffer.from(pdfBytes).toString("base64");

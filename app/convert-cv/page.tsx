@@ -587,7 +587,6 @@ function DownloadBar({
 // ── Main page ────────────────────────────────────────────────────────────────
 export default function CVConverterPage() {
   const [file, setFile] = useState<File | null>(null);
-  const [apiKey, setApiKey] = useState("");
   const [options, setOptions] = useState<Options>({
     includeUserDetails: true,
     maxProjects: 5,
@@ -607,13 +606,12 @@ export default function CVConverterPage() {
   }, []);
 
   const convert = async () => {
-    if (!file || !apiKey.trim()) return;
+    if (!file) return;
     setError("");
     setResult(null);
 
     const fd = new FormData();
     fd.append("cv", file);
-    fd.append("apiKey", apiKey.trim());
     fd.append("includeName", "true");
     fd.append("includePhone", String(options.includeUserDetails));
     fd.append("includeEmail", String(options.includeUserDetails));
@@ -657,7 +655,6 @@ export default function CVConverterPage() {
 
   const canConvert =
     !!file &&
-    apiKey.trim().length > 10 &&
     state !== "uploading" &&
     state !== "parsing" &&
     state !== "generating";
@@ -720,53 +717,6 @@ export default function CVConverterPage() {
         {state !== "done" && (
           <div className="flex flex-col gap-5">
             <Steps state={state} />
-
-            {/* API Key */}
-            <div
-              className="border rounded-xl p-5"
-              style={{
-                background: "var(--surface)",
-                borderColor: "var(--border)",
-              }}
-            >
-              <div className="flex items-center gap-2.5 mb-3">
-                <div>
-                  <div
-                    className="font-semibold text-[14px]"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    Groq API Key
-                  </div>
-                  <div
-                    className="text-[12px]"
-                    style={{ color: "var(--text-muted)" }}
-                  >
-                    Get a free key at{" "}
-                    <a
-                      href="https://console.groq.com/keys"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ color: "var(--accent)" }}
-                      className="underline"
-                    >
-                      console.groq.com
-                    </a>
-                  </div>
-                </div>
-              </div>
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="gsk_..."
-                className="w-full rounded-lg px-3 py-2.5 text-[13px] font-mono outline-none"
-                style={{
-                  border: "1px solid var(--border)",
-                  color: "var(--text-primary)",
-                  background: "var(--bg)",
-                }}
-              />
-            </div>
 
             {/* File upload */}
             <div
@@ -1065,7 +1015,6 @@ export default function CVConverterPage() {
                 className="text-center text-[12px] -mt-2"
                 style={{ color: "var(--text-muted)" }}
               >
-                {!apiKey ? "Add your Groq API key  · " : ""}
                 {!file ? "Upload a CV file" : ""}
               </p>
             )}

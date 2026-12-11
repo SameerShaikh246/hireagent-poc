@@ -11,7 +11,7 @@ import ProviderCard from "./ProviderCard";
 
 export default function SearchSetupPanel() {
     const router = useRouter();
-    const { jdMode, structuredJD, freeTextJD } = useJD();
+    const { jdMode, structuredJD, freeTextJD, groqApiKey } = useJD();
     const { provider, setProvider, loading, error, runSearch } = useWebSearch();
 
     const isFreeText = jdMode === "freetext";
@@ -42,6 +42,7 @@ export default function SearchSetupPanel() {
             structuredJD,
             jdMode,
             jdText,
+            groqApiKey
         });
 
         if (ok) {

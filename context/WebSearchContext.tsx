@@ -14,6 +14,7 @@ interface RunSearchArgs {
     /** "Load more": add this batch to the list already on screen instead of replacing it. */
     append?: boolean;
     locations?: string[];
+    groqApiKey: string;
 }
 
 

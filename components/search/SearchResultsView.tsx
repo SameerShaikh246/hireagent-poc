@@ -12,7 +12,7 @@ import CandidateFiltersPanel from "./CandidateFiltersPanel";
 
 export default function SearchResultsView() {
     const router = useRouter();
-    const { jdMode, structuredJD, freeTextJD } = useJD();
+    const { jdMode, structuredJD, freeTextJD, groqApiKey } = useJD();
     const {
         provider,
         results,
@@ -79,7 +79,7 @@ export default function SearchResultsView() {
     // "already seen" before your filters ever run on anything, and you get
     // zero results regardless of how loose the filters are.
     const applyFilters = async (filters: CandidateFilters | undefined) => {
-        await runSearch({ structuredJD, jdMode, jdText, filters, freshSearch: true });
+        await runSearch({ structuredJD, jdMode, jdText, filters, freshSearch: true, groqApiKey });
     };
 
     // Fetch the NEXT batch of people (ones not shown yet) and add them below the
@@ -89,7 +89,7 @@ export default function SearchResultsView() {
     const loadMore = async () => {
         setLoadedMore(true);
         await runSearch({
-            structuredJD, jdMode, jdText,
+            structuredJD, jdMode, jdText, groqApiKey,
             filters: lastFilters,
             freshSearch: freshMode,   // was hard-coded false
             append: true,
@@ -99,7 +99,7 @@ export default function SearchResultsView() {
     // Phase 5 — bypass the 30-day "already seen" exclusion, keeping whatever
     // filters are currently active.
     const runFreshSearch = async () => {
-        await runSearch({ structuredJD, jdMode, jdText, filters: lastFilters, freshSearch: true });
+        await runSearch({ structuredJD, jdMode, jdText, groqApiKey, filters: lastFilters, freshSearch: true });
     };
 
     return (

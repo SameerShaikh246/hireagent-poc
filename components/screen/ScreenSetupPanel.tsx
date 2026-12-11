@@ -8,7 +8,7 @@ import ResumeUploader from "@/components/ResumeUploader";
 
 export default function ScreenSetupPanel() {
     const router = useRouter();
-    const { jdMode, structuredJD, freeTextJD } = useJD();
+    const { jdMode, structuredJD, freeTextJD, groqApiKey } = useJD();
     const { files, setFiles, error, runScreening } = useScreening();
 
     const isFreeText = jdMode === "freetext";
@@ -21,7 +21,7 @@ export default function ScreenSetupPanel() {
     const canSubmit = files.length > 0 && hasJD;
 
     const handleRun = async () => {
-        const ok = await runScreening({ jdMode, structuredJD, freeTextJD });
+        const ok = await runScreening({ jdMode, structuredJD, freeTextJD, groqApiKey });
         if (ok) router.push("/screen/results");
     };
 

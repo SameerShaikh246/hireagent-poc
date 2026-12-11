@@ -60,7 +60,7 @@ export function ScreeningProvider({ children }: { children: ReactNode }) {
       formData.append("experienceMax", String(structuredJD.experienceRange.max));
       formData.append("educationRequired", structuredJD.educationRequired);
     }
-    formData.append("apiKey", groqApiKey);
+    if (groqApiKey?.trim()) formData.append("apiKey", groqApiKey.trim());
     files.forEach((f) => formData.append("resumes", f));
 
     const interval = setInterval(() => {

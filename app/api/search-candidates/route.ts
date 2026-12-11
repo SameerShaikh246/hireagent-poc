@@ -2119,14 +2119,10 @@ async function handleSearch(req: NextRequest) {
         : undefined;
 
     const searchContextHash = buildSearchContextHash(finalJobTitle, allSkills, searchLocations);
-    // Undefined on a "fresh search": every already-seen pre-check and exclusion
-    // below keys off this, so leaving it unset turns the 30-day rule off.
     const seenContext = freshSearch ? undefined : searchContextHash;
     const excludeSet = new Set<string>(excludeKeys);
     const requestSeen = new Set<string>();
-    // Cursor only matters in fresh mode (nothing else advances the search then).
-    // In normal mode, the 30-day "seen" rule already moves the search forward, and
-    // the DB provider advances via SQL exclusion, so it always starts at page 0.
+
     const baseStartPage = freshSearch && provider !== "db"
       ? Math.max(0, Math.floor(Number(startPage)) || 0)
       : 0;

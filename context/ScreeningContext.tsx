@@ -12,6 +12,7 @@ interface RunScreeningArgs {
   jdMode: JDMode;
   structuredJD: StructuredJD;
   freeTextJD: string;
+  groqApiKey: string;
 }
 
 interface ScreeningContextValue {
